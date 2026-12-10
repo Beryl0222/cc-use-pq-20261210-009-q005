@@ -78,6 +78,10 @@ export function buildChunkSchedule(input: Uint8Array, kind: Exclude<SplitSchedul
   return out;
 }
 
+function isAsciiAlpha(byte: number): boolean {
+  return (byte >= 0x41 && byte <= 0x5a) || (byte >= 0x61 && byte <= 0x7a);
+}
+
 function sliceByCutPoints(input: Uint8Array, cuts: Set<number>): Uint8Array[] {
   const sorted = Array.from(cuts).filter((idx) => idx > 0 && idx < input.length).sort((a, b) => a - b);
   if (sorted.length === 0) {
@@ -201,6 +205,12 @@ export class SplitEquivalenceVerifier {
       if (cuts.length === 0 && b >= 0x80 && b <= 0xbf) cuts.push(i);
       else if (cuts.length === 1 && b === 0x3d) cuts.push(i);
       else if (cuts.length === 2 && b === 0x3a) cuts.push(i + 1);
+    }
+    // 在内层自愈前瞻（'<xxx' 结构签名）内部也制造断点，确保前瞻中途快照续解字节等价
+    for (let i = 0; i < input.length - 2 && cuts.length < 6; i += 1) {
+      if (input[i] === 0x3c && (input[i + 1] === 0x2f || isAsciiAlpha(input[i + 1]!))) {
+        if (!cuts.includes(i + 1)) cuts.push(i + 1);
+      }
     }
     if (input.length > 8) cuts.push(Math.floor(input.length / 3), Math.floor((input.length * 2) / 3));
     return cuts;

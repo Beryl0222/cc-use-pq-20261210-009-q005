@@ -19,6 +19,7 @@ export type NormalizedDomainToken =
   | { readonly kind: 'stamp_open'; readonly record: ReviewStampRecord; readonly selfClosing: boolean; readonly startByteOffset: number; readonly endByteOffset: number }
   | { readonly kind: 'stamp_close'; readonly startByteOffset: number; readonly endByteOffset: number }
   | { readonly kind: 'tool_payload'; readonly payload: NormalizedToolPayload; readonly startByteOffset: number; readonly endByteOffset: number }
+  | { readonly kind: 'inner_recovery'; readonly unitKind: 'tool_event' | 'tag_head'; readonly startByteOffset: number; readonly endByteOffset: number }
   | { readonly kind: 'sync'; readonly discardedByteLength: number; readonly reason: 'explicit_barrier' | 'fault_recovery'; readonly startByteOffset: number; readonly endByteOffset: number };
 
 export interface NormalizationOutcome {
@@ -38,6 +39,9 @@ export class ContractNormalizer {
     }
     if (token.kind === 'sync_marker') {
       return { domainTokens: [{ kind: 'sync', discardedByteLength: token.discardedByteLength, reason: token.reason, startByteOffset: token.startByteOffset, endByteOffset: token.endByteOffset }], diagnostics: [] };
+    }
+    if (token.kind === 'inner_recovery') {
+      return { domainTokens: [{ kind: 'inner_recovery', unitKind: token.unitKind, startByteOffset: token.startByteOffset, endByteOffset: token.endByteOffset }], diagnostics: [] };
     }
     if (token.kind === 'close_tag') return this.normalizeCloseTag(token, activeCueId);
     if (token.kind === 'open_tag') return this.normalizeOpenTag(token, activeCueId);

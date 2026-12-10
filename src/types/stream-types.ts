@@ -14,6 +14,7 @@ export type DiagnosticCode =
   | 'LEXER_UNESCAPED_LT' | 'LEXER_UNKNOWN_ENTITY' | 'LEXER_MALFORMED_TAG'
   | 'LEXER_UNCLOSED_TAG_AT_EOF' | 'LEXER_UNCLOSED_RAW_AT_EOF'
   | 'LEXER_UNCLOSED_COMMENT_AT_EOF' | 'LEXER_UNCLOSED_TOOL_EVENT_AT_EOF'
+  | 'LEXER_INNER_UNIT_HEALED'
   | 'BUFFER_LIMIT_EXCEEDED' | 'JSON_SYNTAX_ERROR' | 'JSON_DEPTH_EXCEEDED'
   | 'CONTRACT_UNKNOWN_TAG' | 'CONTRACT_INVALID_ATTRIBUTE'
   | 'CONTRACT_INVALID_TOOL_PAYLOAD' | 'CONTRACT_PUBLIC_REFERRAL_LEAK'
@@ -150,6 +151,7 @@ export interface CueLedgerSummary {
   readonly ticketIds: readonly string[];
   readonly followupPlanIds: readonly string[];
   readonly latestVerdict: StampVerdict | 'unreviewed';
+  readonly innerDegraded: boolean;
 }
 
 export interface SessionSummary {

@@ -1,6 +1,7 @@
 // 混合文本、场控标签、原文块与工具事件闭合边界的任意切分词法状态机
 // 严格保证真正 EOF 前待定前缀不提前冲刷，追踪峰值待定缓冲字节并支持 @@CUE-SYNC@@ 重同步
 
+import { HealBoundaryProbe } from './heal-boundary-probe';
 import { IncrementalJsonMachine } from '../json/incremental-json-machine';
 import { DecodedCharSpan, JsonValue, StreamDiagnostic, StreamProcessorConfig } from '../types/stream-types';
 
@@ -9,6 +10,7 @@ export type RawLexerToken =
   | { readonly kind: 'open_tag'; readonly tagName: string; readonly attributes: Readonly<Record<string, string>>; readonly selfClosing: boolean; readonly startByteOffset: number; readonly endByteOffset: number }
   | { readonly kind: 'close_tag'; readonly tagName: string; readonly startByteOffset: number; readonly endByteOffset: number }
   | { readonly kind: 'tool_event'; readonly attributes: Readonly<Record<string, string>>; readonly jsonOk: boolean; readonly jsonValue?: JsonValue; readonly startByteOffset: number; readonly endByteOffset: number }
+  | { readonly kind: 'inner_recovery'; readonly unitKind: 'tool_event' | 'tag_head'; readonly startByteOffset: number; readonly endByteOffset: number }
   | { readonly kind: 'sync_marker'; readonly discardedByteLength: number; readonly reason: 'explicit_barrier' | 'fault_recovery'; readonly startByteOffset: number; readonly endByteOffset: number };
 
 export interface LexerStepOutcome { readonly tokens: readonly RawLexerToken[]; readonly diagnostics: readonly StreamDiagnostic[] }
@@ -17,10 +19,9 @@ type LexerMode =
   | 'plain_text' | 'lt_dispatch' | 'bang_dispatch' | 'raw_body' | 'comment_body'
   | 'tag_name' | 'close_tag_name' | 'close_tag_ws' | 'attr_ws' | 'attr_name'
   | 'attr_after_name' | 'attr_before_val' | 'attr_val' | 'tag_self_close'
-  | 'tag_error_drain' | 'tool_body' | 'tool_close_probe' | 'fault_resync';
+  | 'tag_error_drain' | 'tool_body' | 'tool_boundary_probe' | 'fault_resync';
 
 const SYNC_SENTINEL = '@@CUE-SYNC@@\n';
-const TOOL_CLOSE_PREFIX = '</tool_event';
 const NAMED_ENTITIES: Readonly<Record<string, string>> = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" };
 
 function buildKmpTable(pattern: string): readonly number[] {
@@ -64,7 +65,8 @@ export class HybridTagLexer {
   private attrEntityStartByte = -1;
   private toolOpenStartByte = 0;
   private toolAttributes: Record<string, string> = {};
-  private toolCloseProbeSpans: DecodedCharSpan[] = [];
+  private readonly healProbe = new HealBoundaryProbe();
+  private toolProbeSpans: DecodedCharSpan[] = [];
   private toolJsonDiagnosticEmitted = false;
   private faultStartByte = 0;
   private resyncMatchLen = 0;
@@ -111,7 +113,7 @@ export class HybridTagLexer {
     } else if (this.mode === 'comment_body') {
       this.flushPlainText(tokens);
       diagnostics.push(this.makeDiag('LEXER_UNCLOSED_COMMENT_AT_EOF', 'error', this.tagStartByte, eofByteOffset, '流结束处存在未闭合的注释块'));
-    } else if (this.mode === 'tool_body' || this.mode === 'tool_close_probe') {
+    } else if (this.mode === 'tool_body' || this.mode === 'tool_boundary_probe') {
       diagnostics.push(this.makeDiag('LEXER_UNCLOSED_TOOL_EVENT_AT_EOF', 'error', this.toolOpenStartByte, eofByteOffset, '流结束处存在未闭合的 <tool_event> 载荷块'));
     } else if (this.mode !== 'fault_resync') {
       this.flushPlainText(tokens);
@@ -134,7 +136,8 @@ export class HybridTagLexer {
       currentAttrQuote: this.currentAttrQuote, currentAttrVal: this.currentAttrVal,
       attrEntityActive: this.attrEntityActive, attrEntityBuffer: this.attrEntityBuffer,
       attrEntityStartByte: this.attrEntityStartByte, toolOpenStartByte: this.toolOpenStartByte,
-      toolAttributes: { ...this.toolAttributes }, toolCloseProbeSpans: structuredClone(this.toolCloseProbeSpans),
+      toolAttributes: { ...this.toolAttributes },
+      healProbe: this.healProbe.exportSnapshot(), toolProbeSpans: structuredClone(this.toolProbeSpans),
       toolJsonDiagnosticEmitted: this.toolJsonDiagnosticEmitted,
       faultStartByte: this.faultStartByte, resyncMatchLen: this.resyncMatchLen,
     };
@@ -152,7 +155,8 @@ export class HybridTagLexer {
     this.currentAttrVal = String(raw.currentAttrVal ?? ''); this.attrEntityActive = Boolean(raw.attrEntityActive);
     this.attrEntityBuffer = String(raw.attrEntityBuffer ?? ''); this.attrEntityStartByte = Number(raw.attrEntityStartByte ?? -1);
     this.toolOpenStartByte = Number(raw.toolOpenStartByte ?? 0); this.toolAttributes = { ...((raw.toolAttributes as Record<string, string>) ?? {}) };
-    this.toolCloseProbeSpans = structuredClone((raw.toolCloseProbeSpans as DecodedCharSpan[]) ?? []);
+    this.healProbe.restoreSnapshot((raw.healProbe as Record<string, unknown>) ?? {});
+    this.toolProbeSpans = structuredClone((raw.toolProbeSpans as DecodedCharSpan[]) ?? []);
     this.toolJsonDiagnosticEmitted = Boolean(raw.toolJsonDiagnosticEmitted);
     this.faultStartByte = Number(raw.faultStartByte ?? 0); this.resyncMatchLen = Number(raw.resyncMatchLen ?? 0);
   }
@@ -168,14 +172,14 @@ export class HybridTagLexer {
       case 'close_tag_name': this.consumeCloseTagName(span, tokens, diagnostics); return;
       case 'close_tag_ws': this.consumeCloseTagWs(span, tokens, diagnostics); return;
       case 'attr_ws': this.consumeAttrWs(span, tokens, diagnostics); return;
-      case 'attr_name': this.consumeAttrName(span, diagnostics); return;
-      case 'attr_after_name': this.consumeAttrAfterName(span, diagnostics); return;
-      case 'attr_before_val': this.consumeAttrBeforeVal(span, diagnostics); return;
+      case 'attr_name': this.consumeAttrName(span, tokens, diagnostics); return;
+      case 'attr_after_name': this.consumeAttrAfterName(span, tokens, diagnostics); return;
+      case 'attr_before_val': this.consumeAttrBeforeVal(span, tokens, diagnostics); return;
       case 'attr_val': this.consumeAttrVal(span, diagnostics); return;
       case 'tag_self_close': this.consumeTagSelfClose(span, tokens, diagnostics); return;
       case 'tag_error_drain': if (span.text === '>') this.mode = 'plain_text'; return;
       case 'tool_body': this.consumeToolBody(span, diagnostics); return;
-      case 'tool_close_probe': this.consumeToolCloseProbe(span, tokens, diagnostics); return;
+      case 'tool_boundary_probe': this.consumeToolBoundaryProbe(span, tokens, diagnostics); return;
       case 'fault_resync': this.consumeFaultResync(span, tokens); return;
     }
   }
@@ -260,14 +264,14 @@ export class HybridTagLexer {
     else if (this.isWhitespace(ch)) this.mode = 'attr_ws';
     else if (ch === '/') this.mode = 'tag_self_close';
     else if (ch === '>') this.completeOpenTag(false, span.byteEnd, tokens);
-    else this.failMalformedTag(span, `标签名 "${this.currentTagName}" 后遇到非法字符 "${ch}"`, diagnostics);
+    else this.failMalformedTag(span, `标签名 "${this.currentTagName}" 后遇到非法字符 "${ch}"`, tokens, diagnostics);
   }
 
   private consumeCloseTagName(span: DecodedCharSpan, tokens: RawLexerToken[], diagnostics: StreamDiagnostic[]): void {
     const ch = span.text;
     if (this.currentTagName.length === 0) {
       if (this.isTagNameStart(ch)) this.currentTagName = ch;
-      else this.failMalformedTag(span, `闭合标签缺少合法名称起始符 "${ch}"`, diagnostics);
+      else this.failMalformedTag(span, `闭合标签缺少合法名称起始符 "${ch}"`, tokens, diagnostics);
       return;
     }
     if (this.isTagNameChar(ch)) this.currentTagName += ch;
@@ -275,7 +279,7 @@ export class HybridTagLexer {
     else if (ch === '>') {
       tokens.push({ kind: 'close_tag', tagName: this.currentTagName, startByteOffset: this.tagStartByte, endByteOffset: span.byteEnd });
       this.mode = 'plain_text';
-    } else this.failMalformedTag(span, `闭合标签 "</${this.currentTagName}" 含非法字符 "${ch}"`, diagnostics);
+    } else this.failMalformedTag(span, `闭合标签 "</${this.currentTagName}" 含非法字符 "${ch}"`, tokens, diagnostics);
   }
 
   private consumeCloseTagWs(span: DecodedCharSpan, tokens: RawLexerToken[], diagnostics: StreamDiagnostic[]): void {
@@ -283,7 +287,7 @@ export class HybridTagLexer {
     if (span.text === '>') {
       tokens.push({ kind: 'close_tag', tagName: this.currentTagName, startByteOffset: this.tagStartByte, endByteOffset: span.byteEnd });
       this.mode = 'plain_text';
-    } else this.failMalformedTag(span, `闭合标签 "</${this.currentTagName}" 期望 ">"，遇到 "${span.text}"`, diagnostics);
+    } else this.failMalformedTag(span, `闭合标签 "</${this.currentTagName}" 期望 ">"，遇到 "${span.text}"`, tokens, diagnostics);
   }
 
   private consumeAttrWs(span: DecodedCharSpan, tokens: RawLexerToken[], diagnostics: StreamDiagnostic[]): void {
@@ -292,28 +296,28 @@ export class HybridTagLexer {
     if (ch === '/') this.mode = 'tag_self_close';
     else if (ch === '>') this.completeOpenTag(false, span.byteEnd, tokens);
     else if (this.isTagNameStart(ch)) { this.currentAttrName = ch; this.mode = 'attr_name'; }
-    else this.failMalformedTag(span, `标签 "<${this.currentTagName}" 属性名起始字符非法："${ch}"`, diagnostics);
+    else this.failMalformedTag(span, `标签 "<${this.currentTagName}" 属性名起始字符非法："${ch}"`, tokens, diagnostics);
   }
 
-  private consumeAttrName(span: DecodedCharSpan, diagnostics: StreamDiagnostic[]): void {
+  private consumeAttrName(span: DecodedCharSpan, tokens: RawLexerToken[], diagnostics: StreamDiagnostic[]): void {
     if (this.isTagNameChar(span.text)) this.currentAttrName += span.text;
     else if (span.text === '=') this.mode = 'attr_before_val';
     else if (this.isWhitespace(span.text)) this.mode = 'attr_after_name';
-    else this.failMalformedTag(span, `属性 "${this.currentAttrName}" 后期望 "="，遇到 "${span.text}"`, diagnostics);
+    else this.failMalformedTag(span, `属性 "${this.currentAttrName}" 后期望 "="，遇到 "${span.text}"`, tokens, diagnostics);
   }
 
-  private consumeAttrAfterName(span: DecodedCharSpan, diagnostics: StreamDiagnostic[]): void {
+  private consumeAttrAfterName(span: DecodedCharSpan, tokens: RawLexerToken[], diagnostics: StreamDiagnostic[]): void {
     if (this.isWhitespace(span.text)) return;
     if (span.text === '=') this.mode = 'attr_before_val';
-    else this.failMalformedTag(span, `属性 "${this.currentAttrName}" 缺少 "="`, diagnostics);
+    else this.failMalformedTag(span, `属性 "${this.currentAttrName}" 缺少 "="`, tokens, diagnostics);
   }
 
-  private consumeAttrBeforeVal(span: DecodedCharSpan, diagnostics: StreamDiagnostic[]): void {
+  private consumeAttrBeforeVal(span: DecodedCharSpan, tokens: RawLexerToken[], diagnostics: StreamDiagnostic[]): void {
     if (this.isWhitespace(span.text)) return;
     if (span.text === '"' || span.text === "'") {
       this.currentAttrQuote = span.text; this.currentAttrVal = '';
       this.attrEntityActive = false; this.attrEntityBuffer = ''; this.mode = 'attr_val';
-    } else this.failMalformedTag(span, `属性 "${this.currentAttrName}" 的值须加引号`, diagnostics);
+    } else this.failMalformedTag(span, `属性 "${this.currentAttrName}" 的值须加引号`, tokens, diagnostics);
   }
 
   private consumeAttrVal(span: DecodedCharSpan, diagnostics: StreamDiagnostic[]): void {
@@ -338,14 +342,14 @@ export class HybridTagLexer {
 
   private consumeTagSelfClose(span: DecodedCharSpan, tokens: RawLexerToken[], diagnostics: StreamDiagnostic[]): void {
     if (span.text === '>') this.completeOpenTag(true, span.byteEnd, tokens);
-    else this.failMalformedTag(span, `自闭合标签 "<${this.currentTagName}/" 后必须紧跟 ">"`, diagnostics);
+    else this.failMalformedTag(span, `自闭合标签 "<${this.currentTagName}/" 后必须紧跟 ">"`, tokens, diagnostics);
   }
 
   private completeOpenTag(selfClosing: boolean, endByteOffset: number, tokens: RawLexerToken[]): void {
     const attrs = { ...this.currentAttributes };
     if (this.currentTagName === 'tool_event' && !selfClosing) {
       this.toolOpenStartByte = this.tagStartByte; this.toolAttributes = attrs;
-      this.toolCloseProbeSpans = []; this.toolJsonDiagnosticEmitted = false;
+      this.toolProbeSpans = []; this.toolJsonDiagnosticEmitted = false;
       this.jsonMachine.reset(this.config.maxJsonDepth); this.mode = 'tool_body';
       return;
     }
@@ -355,37 +359,114 @@ export class HybridTagLexer {
 
   private consumeToolBody(span: DecodedCharSpan, diagnostics: StreamDiagnostic[]): void {
     if (!this.jsonMachine.isInsideStringLiteral() && span.text === '<') {
-      this.toolCloseProbeSpans = [span]; this.mode = 'tool_close_probe';
+      // 不立即下结论：进入跨分块结构边界前瞻，只有完整合法的已知标签签名才会收口
+      this.toolProbeSpans = [span];
+      this.healProbe.reset(span);
+      this.mode = 'tool_boundary_probe';
       return;
     }
     const diag = this.jsonMachine.feedChar(span);
     if (diag && !this.toolJsonDiagnosticEmitted) { this.toolJsonDiagnosticEmitted = true; diagnostics.push(diag); }
   }
 
-  private consumeToolCloseProbe(span: DecodedCharSpan, tokens: RawLexerToken[], diagnostics: StreamDiagnostic[]): void {
-    this.toolCloseProbeSpans.push(span);
-    const probeText = this.toolCloseProbeSpans.map((s) => s.text).join('');
-    if (probeText.length <= TOOL_CLOSE_PREFIX.length && TOOL_CLOSE_PREFIX.startsWith(probeText)) return;
-    if (probeText.length > TOOL_CLOSE_PREFIX.length && probeText.startsWith(TOOL_CLOSE_PREFIX)) {
-      const tail = probeText.slice(TOOL_CLOSE_PREFIX.length);
-      if (/^[ \t\r\n]*$/.test(tail)) return;
-      if (/^[ \t\r\n]*>$/.test(tail)) {
-        const finishRes = this.jsonMachine.finishPayload(this.toolCloseProbeSpans[0]!.byteStart);
-        if (!finishRes.ok && finishRes.diagnostic && !this.toolJsonDiagnosticEmitted) {
-          this.toolJsonDiagnosticEmitted = true; diagnostics.push(finishRes.diagnostic);
-        }
-        tokens.push({ kind: 'tool_event', attributes: { ...this.toolAttributes }, jsonOk: finishRes.ok, jsonValue: finishRes.value, startByteOffset: this.toolOpenStartByte, endByteOffset: span.byteEnd });
-        this.toolCloseProbeSpans = []; this.mode = 'plain_text';
+  private consumeToolBoundaryProbe(span: DecodedCharSpan, tokens: RawLexerToken[], diagnostics: StreamDiagnostic[]): void {
+    this.toolProbeSpans.push(span);
+    const status = this.healProbe.feedChar(span);
+    if (status === 'pending') return;
+
+    const buffered = [...this.toolProbeSpans];
+    const boundary = this.healProbe.getBoundary();
+    this.toolProbeSpans = [];
+
+    if (status === 'boundary' && boundary) {
+      if (boundary.kind === 'tool_event' && boundary.isClose) {
+        this.finalizeExplicitToolClose(boundary, tokens, diagnostics);
         return;
       }
+      // 命中其他已知结构边界（后续兄弟标签/外层闭合）：把故障影响收口在当前 tool_event 内并自愈
+      this.commitToolInnerHeal(boundary, buffered, tokens, diagnostics);
+      return;
     }
-    const buffered = [...this.toolCloseProbeSpans];
-    this.toolCloseProbeSpans = []; this.mode = 'tool_body';
-    for (let i = 0; i < buffered.length - 1; i += 1) {
-      const diag = this.jsonMachine.feedChar(buffered[i]!);
-      if (diag && !this.toolJsonDiagnosticEmitted) { this.toolJsonDiagnosticEmitted = true; diagnostics.push(diag); }
+
+    // 前瞻候选不是合法结构边界（如 "< 15"、"<30%"、"<foo"）：按旧语义把候选字符回放给 JSON 状态机
+    this.rollbackRejectedProbe(buffered, tokens, diagnostics);
+  }
+
+  private finalizeExplicitToolClose(boundary: NonNullable<ReturnType<HealBoundaryProbe['getBoundary']>>, tokens: RawLexerToken[], diagnostics: StreamDiagnostic[]): void {
+    const finishRes = this.jsonMachine.finishPayload(boundary.startByteOffset);
+    if (!finishRes.ok && finishRes.diagnostic && !this.toolJsonDiagnosticEmitted) {
+      this.toolJsonDiagnosticEmitted = true; diagnostics.push(finishRes.diagnostic);
     }
-    this.consumeToolBody(buffered[buffered.length - 1]!, diagnostics);
+    tokens.push({ kind: 'tool_event', attributes: { ...this.toolAttributes }, jsonOk: finishRes.ok, jsonValue: finishRes.value, startByteOffset: this.toolOpenStartByte, endByteOffset: boundary.endByteOffset });
+    if (!finishRes.ok) tokens.push({ kind: 'inner_recovery', unitKind: 'tool_event', startByteOffset: this.toolOpenStartByte, endByteOffset: boundary.endByteOffset });
+    this.resetToolUnitState();
+    this.mode = 'plain_text';
+  }
+
+  private rollbackRejectedProbe(buffered: DecodedCharSpan[], tokens: RawLexerToken[], diagnostics: StreamDiagnostic[]): void {
+    let i = 0;
+    while (i < buffered.length) {
+      const item = buffered[i]!;
+      if (this.mode === 'tool_body') {
+        const diag = this.jsonMachine.feedChar(item);
+        if (diag && !this.toolJsonDiagnosticEmitted) { this.toolJsonDiagnosticEmitted = true; diagnostics.push(diag); }
+        i += 1;
+        continue;
+      }
+      // 回放中遇到新的 '<' 起点：从该字符起重新开启结构边界前瞻，消费后续字符直到前瞻得出结论
+      const subStart = i;
+      this.toolProbeSpans = [item];
+      this.healProbe.reset(item);
+      let subStatus: ReturnType<HealBoundaryProbe['feedChar']> = this.healProbe.status;
+      i += 1;
+      while (i < buffered.length && subStatus === 'pending') {
+        const next = buffered[i]!;
+        this.toolProbeSpans.push(next);
+        subStatus = this.healProbe.feedChar(next);
+        i += 1;
+      }
+      if (subStatus === 'pending') {
+        // 子前瞻在本次输入末尾仍为半截前缀：保留前瞻状态，等待后续分块字符继续判定
+        this.mode = 'tool_boundary_probe';
+        return;
+      }
+      const subBoundary = this.healProbe.getBoundary();
+      const subSpans = buffered.slice(subStart, i);
+      this.toolProbeSpans = [];
+      if (subStatus === 'boundary' && subBoundary) {
+        if (subBoundary.kind === 'tool_event' && subBoundary.isClose) {
+          this.finalizeExplicitToolClose(subBoundary, tokens, diagnostics);
+          return;
+        }
+        this.commitToolInnerHeal(subBoundary, subSpans, tokens, diagnostics);
+        return;
+      }
+      // 子前瞻同样被否决：其字符继续作为普通 JSON 字符回放
+      this.mode = 'tool_body';
+    }
+  }
+
+  private commitToolInnerHeal(boundary: NonNullable<ReturnType<HealBoundaryProbe['getBoundary']>>, boundarySpans: DecodedCharSpan[], tokens: RawLexerToken[], diagnostics: StreamDiagnostic[]): void {
+    const unitStart = this.toolOpenStartByte;
+    const unitEnd = boundary.startByteOffset;
+    const finishRes = this.jsonMachine.finishPayload(unitEnd);
+    if (!finishRes.ok && finishRes.diagnostic && !this.toolJsonDiagnosticEmitted) {
+      this.toolJsonDiagnosticEmitted = true; diagnostics.push(finishRes.diagnostic);
+    }
+    tokens.push({ kind: 'tool_event', attributes: { ...this.toolAttributes }, jsonOk: finishRes.ok, jsonValue: finishRes.value, startByteOffset: unitStart, endByteOffset: unitEnd });
+    diagnostics.push(this.makeDiag('LEXER_INNER_UNIT_HEALED', 'error', unitStart, unitEnd, `内层 <tool_event> 载荷残缺或缺失闭合标签，已在已知结构边界（${boundary.isClose ? '</' : '<'}${boundary.kind}>，字节 ${unitEnd}）收口并继续解析后续兄弟事件`));
+    tokens.push({ kind: 'inner_recovery', unitKind: 'tool_event', startByteOffset: unitStart, endByteOffset: unitEnd });
+    this.resetToolUnitState();
+    this.mode = 'plain_text';
+    // 将边界标签自身按普通字符流重新分发，保证后续完好兄弟事件与外层闭合正常解析
+    for (const item of boundarySpans) this.stepChar(item, false, tokens, diagnostics);
+  }
+
+  private resetToolUnitState(): void {
+    this.toolAttributes = {};
+    this.toolProbeSpans = [];
+    this.toolJsonDiagnosticEmitted = false;
+    this.jsonMachine.reset(this.config.maxJsonDepth);
   }
 
   private consumeFaultResync(span: DecodedCharSpan, tokens: RawLexerToken[]): void {
@@ -407,7 +488,7 @@ export class HybridTagLexer {
       else if (this.syncProbeSpans.length > 0) earliestPending = this.syncProbeSpans[0]!.byteStart;
       else if (this.entityActive) earliestPending = this.entityStartByte;
       this.pendingBytes = earliestPending >= 0 ? currentByteEnd - earliestPending : 0;
-    } else if (this.mode === 'tool_body' || this.mode === 'tool_close_probe') {
+    } else if (this.mode === 'tool_body' || this.mode === 'tool_boundary_probe') {
       earliestPending = this.toolOpenStartByte;
       this.pendingBytes = currentByteEnd - this.toolOpenStartByte;
     } else if (this.mode === 'fault_resync') {
@@ -433,13 +514,15 @@ export class HybridTagLexer {
     this.rawBracketCount = 0; this.commentDashCount = 0; this.currentTagName = '';
     this.currentAttributes = {}; this.currentAttrName = ''; this.currentAttrVal = '';
     this.attrEntityActive = false; this.attrEntityBuffer = ''; this.toolAttributes = {};
-    this.toolCloseProbeSpans = []; this.jsonMachine.reset(this.config.maxJsonDepth);
+    this.toolProbeSpans = []; this.jsonMachine.reset(this.config.maxJsonDepth);
     this.faultStartByte = faultStart; this.resyncMatchLen = 0; this.pendingBytes = 0;
     this.mode = 'fault_resync';
   }
 
-  private failMalformedTag(span: DecodedCharSpan, message: string, diagnostics: StreamDiagnostic[]): void {
+  private failMalformedTag(span: DecodedCharSpan, message: string, tokens: RawLexerToken[], diagnostics: StreamDiagnostic[]): void {
     diagnostics.push(this.makeDiag('LEXER_MALFORMED_TAG', 'error', this.tagStartByte, span.byteEnd, message));
+    // 子标签头部损坏只收敛在该残缺标签单元内，并标记所属轮次发生内层局部降级
+    tokens.push({ kind: 'inner_recovery', unitKind: 'tag_head', startByteOffset: this.tagStartByte, endByteOffset: span.byteEnd });
     this.mode = span.text === '>' ? 'plain_text' : 'tag_error_drain';
   }
 

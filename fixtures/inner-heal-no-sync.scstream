@@ -1,0 +1,48 @@
+<!-- 离线合成无 @@CUE-SYNC@@ 屏障的内层最小作用域自愈样本：所有编号与文本均为虚构合成数据 -->
+<segment id="seg-heal-01" title="无屏障内层自愈演练" topic="inner_heal_drill" phase="qa"/>
+<cue id="cue-h01" role="host" dept="front_desk" mode="public_general" turn="1" ts="21:00:01">
+开场口播文本必须完整保留，损坏单元之前的正常字幕一行都不能丢。
+<tool_event name="policy_card" schema="v2" id="evt-broken-h01">{"cardId":"CARD-H01-BAD","topic":"拼包截断少右花括号与闭合引号","generalRule":"残余 JSON 中含办理时限 < 15 个工作日、报销比例 <30% 以及残缺伪前缀 <foo，均不得误判为结构边界","applicableGroups":["居民"<tool_event name="handoff_ticket" schema="v2" id="evt-good-h01">{
+  "ticketId": "TKT-H01",
+  "targetDepartment": "social_sec_desk",
+  "issueSummary": "前一条工具事件残缺后紧随其后的完好转介单，必须被正常解析",
+  "slaHours": 24,
+  "contactChannel": "callback_window",
+  "requiresMaterialCheck": true
+}</tool_event>
+同轮次内紧随的脱敏兄弟标签也要正常工作：<redact kind="phone" mask="[联系电话已屏蔽]">000-2222-3333</redact> 尾部口播文本同样保留。
+</cue>
+<stamp cue="cue-h01" ticket="TKT-H01" reviewer="duty_auditor" verdict="needs_followup" ts="21:03:00"/>
+<cue id="cue-h02" role="specialist" dept="medical_benefit_desk" mode="private_referral" turn="2" ts="21:10:00">
+第二轮先给一条完好转介单，再给一条带未转义换行且显式闭合的残缺工具事件。
+<tool_event name="handoff_ticket" schema="v2" id="evt-good-h02">{
+  "ticketId": "TKT-H02",
+  "targetDepartment": "medical_benefit_desk",
+  "issueSummary": "自愈轮次中的正常后台转介单",
+  "slaHours": 48,
+  "contactChannel": "private_inbox",
+  "requiresMaterialCheck": false
+}</tool_event>
+<tool_event name="policy_card" schema="v2" id="evt-broken-h02">{"cardId":"CARD-H02-BAD","topic":"字符串内混入未转义换行控制字符且容器未闭合","generalRule":"第一行说明
+第二行裸换行直接破坏 JSON 字符串","applicableGroups":["参保人员"]</tool_event>
+<tool_event name="followup_plan" schema="v2" id="evt-good-h02-plan">{
+  "planId": "PLN-H02",
+  "ticketId": "TKT-H02",
+  "checklist": ["复核参保年限", "24 小时内私信反馈"],
+  "deadlineHours": 24,
+  "ownerDept": "followup_desk"
+}</tool_event>
+</cue>
+<stamp cue="cue-h02" ticket="TKT-H02" reviewer="specialist_lead" verdict="approved" ts="21:12:00"/>
+<cue id="cue-h03" role="moderator" dept="front_desk" mode="public_general" turn="3" ts="21:20:00">
+第三轮模拟内层 redact 标签属性缺引号的标签头损坏，故障只收敛在该残缺标签内。
+<redact kind=phone mask="[残缺标签]"/>
+<redact kind="id_no" mask="[证件号已遮蔽]">0000002001010099X</redact>
+<tool_event name="policy_card" schema="v2" id="evt-good-h03">{"cardId":"CARD-H03","topic":"标签头损坏后的完好政策卡","generalRule":"兄弟工具事件正常产出","applicableGroups":["全体居民"],"effectivePeriod":"2026-06"}</tool_event>
+</cue>
+<stamp cue="cue-h03" reviewer="duty_auditor" verdict="rehearsal_revision" ts="21:22:00"/>
+<cue id="cue-h04" role="host" dept="housing_fund_desk" mode="public_general" turn="4" ts="21:30:00">
+第四轮是完全无损轮次，不得被标记任何内层降级。
+<tool_event name="policy_card" schema="v2" id="evt-good-h04">{"cardId":"CARD-H04","topic":"公积金异地贷款","generalRule":"连续缴存六个月以上","applicableGroups":["缴存职工"],"effectivePeriod":"2026-09"}</tool_event>
+</cue>
+<stamp cue="cue-h04" reviewer="policy_reviewer" verdict="approved" ts="21:32:00"/>

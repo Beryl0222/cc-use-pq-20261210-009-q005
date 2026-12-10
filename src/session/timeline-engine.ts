@@ -12,7 +12,7 @@ interface ActiveRedactionFrame { readonly header: RedactionOpenRecord; readonly 
 interface MutableCueLedger {
   readonly header: CueOpenRecord; closed: boolean; publicCharCount: number; redactedSpanCount: number;
   readonly policyCardIds: string[]; readonly ticketIds: string[]; readonly followupPlanIds: string[];
-  latestVerdict: StampVerdict | 'unreviewed';
+  latestVerdict: StampVerdict | 'unreviewed'; innerDegraded: boolean;
 }
 
 export interface TimelineStepOutcome { readonly events: readonly StageCueEvent[]; readonly diagnostics: readonly StreamDiagnostic[] }
@@ -80,7 +80,7 @@ export class TimelineSessionEngine {
         if (!this.cueLedger.has(token.record.cueId)) this.cueOrder.push(token.record.cueId);
         this.cueLedger.set(token.record.cueId, {
           header: token.record, closed: token.selfClosing, publicCharCount: 0, redactedSpanCount: 0,
-          policyCardIds: [], ticketIds: [], followupPlanIds: [], latestVerdict: 'unreviewed',
+          policyCardIds: [], ticketIds: [], followupPlanIds: [], latestVerdict: 'unreviewed', innerDegraded: false,
         });
         events.push(this.emitEvent({ type: 'cue_opened', cue: token.record }, token.startByteOffset, token.endByteOffset, token.record.cueId));
         if (token.selfClosing) {
@@ -202,6 +202,15 @@ export class TimelineSessionEngine {
         events.push(this.emitEvent({ type: 'sync_resumed', discardedByteLength: token.discardedByteLength, reason: token.reason }, token.startByteOffset, token.endByteOffset, this.activeCueId));
         break;
       }
+      case 'inner_recovery': {
+        // 内层单元自愈：不产生回放事件，仅在所属轮次账本上标记发生过内层局部降级
+        const cueId = this.openCue?.header.cueId;
+        if (cueId) {
+          const ledger = this.cueLedger.get(cueId);
+          if (ledger) ledger.innerDegraded = true;
+        }
+        break;
+      }
     }
 
     this.recordExternalDiagnostics(diagnostics);
@@ -238,6 +247,7 @@ export class TimelineSessionEngine {
         publicCharCount: e.publicCharCount, redactedSpanCount: e.redactedSpanCount,
         policyCardIds: [...e.policyCardIds], ticketIds: [...e.ticketIds],
         followupPlanIds: [...e.followupPlanIds], latestVerdict: e.latestVerdict,
+        innerDegraded: e.innerDegraded,
       };
     });
     return {
